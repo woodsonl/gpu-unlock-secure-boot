@@ -24,9 +24,6 @@
 #include "payload_610.h"
 #include "unlock_610.h"
 #include "vbios_610.h"
-/* DIAGNOSTIC BUILD: promote dev_dbg to dev_info (local only) */
-#undef dev_dbg
-#define dev_dbg dev_info
 
 /* Explicit success marker the AD10x payload chain leaves in SEC2 mailbox0. */
 #define GU_AD10X_MARKER 0x67b00001u
@@ -728,11 +725,13 @@ static int unlock_transaction_fwsec(struct unlock_transaction_work *work)
 		wpr_lo, wpr_hi, (unsigned long long)(frts >> 12),
 		(unsigned long long)work->layout.wpr_end);
 	/* Match NVIDIA's initialized-WPR2 check as well as the expected low
-	 * address. Never publish Booter metadata for disabled/alien WPR2. */
+	 * address. Never publish Booter metadata for disabled/alien WPR2.
+	 * FWSEC sizes WPR2 to its own footprint, which can stay below the
+	 * whole reserved FRTS region (0xE1 of 0x100 pages on AD103), so the
+	 * high address is only bounded, not required to reach wpr_end. */
 	if (!(wpr_hi >> 4) || (wpr_hi >> 4) < (wpr_lo >> 4) ||
-	    ((u64)(wpr_hi >> 4) << 12) >= work->layout.wpr_end ||
-	    (wpr_lo >> 4) != (u32)(frts >> 12) ||
-	    (((u64)(wpr_hi >> 4) + 1) << 12) != work->layout.wpr_end)
+	    (((u64)(wpr_hi >> 4) + 1) << 12) > work->layout.wpr_end ||
+	    (wpr_lo >> 4) != (u32)(frts >> 12))
 		ret = -EIO;
 	if (!ret) {
 		work->frts_lo = wpr_lo;
