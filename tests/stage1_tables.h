@@ -5,8 +5,8 @@
 
 /* Intermediate bring-up fixture. Production selects recipes by device ID. */
 static const struct gu_reg_write test_three_plm[] = {
-	{ 0x001fa7cc, 0xfffff0ff }, { 0x00823804, 0xffffffff },
-	{ 0x009a0148, 0xffffffff },
+	{ 0x001fa7cc, 0xfffff0ff, false }, { 0x00823804, 0xffffffff, false },
+	{ 0x009a0148, 0xffffffff, false },
 };
 static const struct gu_write_table test_three_table = GU_WRITE_TABLE(test_three_plm);
 

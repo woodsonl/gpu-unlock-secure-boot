@@ -25,6 +25,9 @@
 #include "unlock_610.h"
 #include "vbios_610.h"
 
+/* Explicit success marker the AD10x payload chain leaves in SEC2 mailbox0. */
+#define GU_AD10X_MARKER 0x67b00001u
+
 enum gu_lifecycle { GU_ALLOCATED, GU_PUBLISHED, GU_ACTIVE, GU_STOCK, GU_QUIESCED };
 struct unlock_transaction_page {
 	void *cpu;
@@ -61,6 +64,7 @@ struct unlock_transaction_work {
 	struct gpu_unlock_booter_hdr booter_hdr;
 	void *payload_cpu;
 	dma_addr_t payload_dma;
+	u32 payload_size;
 	void *stock_cpu;
 	dma_addr_t stock_dma;
 	u64 stock_size;
@@ -245,10 +249,10 @@ static void free_coherent(struct unlock_transaction_work *work)
 		work->fwsec_cpu = NULL;
 	}
 	if (work->booter_cpu)
-		dma_free_coherent(&work->pdev->dev, GU_BOOTER_IMAGE_SIZE,
+		dma_free_coherent(&work->pdev->dev, work->booter_image_size,
 				  work->booter_cpu, work->booter_dma);
 	if (work->payload_cpu)
-		dma_free_coherent(&work->pdev->dev, GU_PAYLOAD_SIZE, work->payload_cpu,
+		dma_free_coherent(&work->pdev->dev, work->payload_size, work->payload_cpu,
 				  work->payload_dma);
 	if (work->stock_cpu)
 		dma_free_coherent(&work->pdev->dev, work->stock_size,
@@ -584,11 +588,14 @@ static int unlock_transaction_dma(struct unlock_transaction_work *work)
 	if (!work->booter_cpu)
 		return GU_RESULT(-ENOMEM);
 	memcpy(work->booter_cpu, work->booter_fw->data + 72, work->booter_image_size);
-	work->payload_cpu = diag_dma_alloc(work, "payload", GU_PAYLOAD_SIZE, &work->payload_dma, GFP_KERNEL);
+	work->payload_cpu = diag_dma_alloc(work, "payload", work->payload_size, &work->payload_dma, GFP_KERNEL);
 	work->meta_cpu = diag_dma_alloc(work, "metadata", GU_WPR_META_SIZE, &work->meta_dma, GFP_KERNEL);
 	if (!work->payload_cpu || !work->meta_cpu)
 		return GU_RESULT(-ENOMEM);
-	gu_payload_fill(work->payload_cpu, GU_FEAT_PLM_OFFSET, ~0u);
+	if (work->family->baked)
+		gu_payload_fill_ad10x(work->payload_cpu);
+	else
+		gu_payload_fill(work->payload_cpu, GU_FEAT_PLM_OFFSET, ~0u);
 	work->stock_size = work->sig_span.size;
 	work->stock_cpu = diag_dma_alloc(work, "stock-signature", work->stock_size, &work->stock_dma, GFP_KERNEL);
 	work->boot_cpu = diag_dma_alloc(work, "boot-image", work->boot_desc.image_size, &work->boot_dma, GFP_KERNEL);
@@ -870,12 +877,23 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
 	work->invocation_halted = !!(ctl & 16);
 	work->fresh = work->launch.reset_asserted && work->launch.reset_released &&
 		work->launch.reloaded && work->launch.started && work->invocation_halted;
-	/* The reference exit does not write the mailboxes. Its nonzero input
-	 * metadata pointer is therefore a reference-specific return, not the
-	 * stock Booter zero-success convention. Hardware confirmation pending. */
-	work->cleanup_complete = work->fresh && (reset_plm & 0xff) == 0xff &&
-		work->mailbox0 == lower_32_bits(work->meta_dma) &&
-		work->mailbox1 == upper_32_bits(work->meta_dma);
+	if (work->family->baked) {
+		/* The AD10x chain writes an explicit marker into mailbox0; an
+		 * all-ones PLM alone is not evidence the payload ran. */
+		dev_dbg(&work->pdev->dev,
+			 "AD10x completion: marker=%#x expected=%#x cpuctl=%#x reset_plm@%#x=%#x mailbox1=%#x\n",
+			 work->mailbox0, GU_AD10X_MARKER, ctl,
+			 GU_SEC2_RESET_PLM_OFFSET, reset_plm, work->mailbox1);
+		work->cleanup_complete = work->fresh &&
+			work->mailbox0 == GU_AD10X_MARKER;
+	} else {
+		/* The reference exit does not write the mailboxes. Its nonzero input
+		 * metadata pointer is therefore a reference-specific return, not the
+		 * stock Booter zero-success convention. Hardware confirmation pending. */
+		work->cleanup_complete = work->fresh && (reset_plm & 0xff) == 0xff &&
+			work->mailbox0 == lower_32_bits(work->meta_dma) &&
+			work->mailbox1 == upper_32_bits(work->meta_dma);
+	}
 	dev_dbg(&work->pdev->dev,
 		 "invocation: index=%zu attempt=%u reset=%u/%u reload=%u start=%u cpuctl=%#x reset_plm@%#x=%#x mailbox=%#x:%#x fresh=%u cleanup_observed=%u result=%d\n",
 		 work->write_index, work->attempt, work->launch.reset_asserted,
@@ -906,7 +924,7 @@ static int publish_signature(struct unlock_transaction_work *work)
 		.fb_size = work->layout_in.usable_fb,
 		.vga_offset = work->layout_in.vga_base,
 		.frts_size = work->layout_in.frts_size,
-		.signature_dma = work->payload_dma, .signature_size = GU_PAYLOAD_SIZE,
+		.signature_dma = work->payload_dma, .signature_size = work->payload_size,
 		.image_size = work->image_span.size,
 		.boot_dma = work->boot_dma, .boot = work->boot_desc,
 	};
@@ -1033,6 +1051,106 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 		table_failure(work, "final-FRTS", &table->entries[table->count - 1], ret) : ret;
 }
 
+/* The baked AD10x chain performs every privileged write in one launch with
+ * the write set fixed in the payload; the table is the readback contract. */
+static int run_baked_writes(struct unlock_transaction_work *work,
+			    const struct gu_write_table *table)
+{
+	u8 *reference;
+	size_t i;
+	bool verified = false;
+	int ret;
+
+	if (work->state != GU_PUBLISHED)
+		return GU_RESULT(-EPROTO);
+	/* Refuse to launch from a payload copy that is not the pinned template. */
+	reference = kvmalloc(work->payload_size, GFP_KERNEL);
+	if (!reference)
+		return GU_RESULT(-ENOMEM);
+	gu_payload_fill_ad10x(reference);
+	ret = memcmp(work->payload_cpu, reference, work->payload_size);
+	kvfree(reference);
+	if (ret) {
+		dev_err(&work->pdev->dev, "payload copy changed before SEC2 start; aborting\n");
+		return GU_RESULT(-EIO);
+	}
+	for (i = 0; i < table->count; i++) {
+		const struct gu_reg_write *entry = &table->entries[i];
+		u32 before = 0;
+
+		if (read_bar(work, entry->addr, &before))
+			return table_failure(work, "prelaunch", entry, -ENODEV);
+		dev_dbg(&work->pdev->dev, "baked prelaunch: index=%zu address=%#x before=%#x expected=%#x\n",
+			 i, entry->addr, before, entry->value);
+		if (!i)
+			work->target_before = before;
+	}
+	{
+		u32 ctl = 0, engine = 0;
+
+		if (read_bar(work, GU_SEC2_BASE + GU_FALCON_CPUCTL_OFFSET, &ctl) || inaccessible(ctl) ||
+		    read_bar(work, GU_SEC2_BASE + GU_FALCON_ENGINE_OFFSET, &engine) || inaccessible(engine))
+			return table_failure(work, "prelaunch", &table->entries[0], -ENODEV);
+		dev_dbg(&work->pdev->dev, "baked prelaunch: cpuctl=%#x engine=%#x\n", ctl, engine);
+	}
+	work->state = GU_ACTIVE;
+	for (work->attempt = 1; work->attempt <= 2; work->attempt++) {
+		u32 lo = 0, hi = 0;
+		bool ok = true;
+
+		work->error_reported = false;
+		work->fresh = work->cleanup_complete = false;
+		memset(&work->launch, 0, sizeof(work->launch));
+		work->write_index = 0;
+		work->target_after = 0;
+		if ((work->attempt > 1) && !work->invocation_halted)
+			return table_failure(work, "prior-halt",
+					     &table->entries[0], -EBUSY);
+		ret = restore_frts(work);
+		if (ret)
+			return table_failure(work, "restore", &table->entries[0], ret);
+		ret = unlock_transaction_boot(work);
+		if (read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &lo) ||
+		    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &hi))
+			return table_failure(work, "result-inaccessible",
+					     &table->entries[0], -ENODEV);
+		if (ret) {
+			dev_err(&work->pdev->dev, "failed invocation WPR2: actual=%#x:%#x saved_FRTS=%#x:%#x\n",
+				lo, hi, work->frts_lo, work->frts_hi);
+			return table_failure(work, "completion", &table->entries[0], ret);
+		}
+		/* One launch performed every write; verify the whole table. FBPA is
+		 * logged but not required: it did not accept the write on any
+		 * observed Ada part. */
+		for (i = 0; i < table->count; i++) {
+			const struct gu_reg_write *entry = &table->entries[i];
+			u32 after = 0;
+
+			work->write_index = i;
+			if (read_bar(work, entry->addr, &after) ||
+			    (after & 0xffff0000u) == 0xbadf0000u)
+				return table_failure(work, "readback", entry, -ENODEV);
+			dev_dbg(&work->pdev->dev, "baked write result: index=%zu attempt=%u address=%#x expected=%#x observed=%#x required=%u\n",
+				 i, work->attempt, entry->addr, entry->value, after,
+				 !entry->optional);
+			if (!entry->optional && after != entry->value)
+				ok = false;
+			work->target_after = after;
+		}
+		if (ok) {
+			verified = true;
+			break;
+		}
+		table_failure(work, "readback", &table->entries[0], -EIO);
+	}
+	if (!verified)
+		return table_failure(work, "readback-exhausted",
+				     &table->entries[table->count - 1], -EIO);
+	ret = restore_frts(work);
+	return ret && table->count ?
+		table_failure(work, "final-FRTS", &table->entries[table->count - 1], ret) : ret;
+}
+
 /* Write the unlock value to one speed selector and read it back. */
 static int write_selector(struct unlock_transaction_work *work, const char *name,
 			  u32 offset, u32 unlock)
@@ -1063,6 +1181,17 @@ static int run_host_writes(struct unlock_transaction_work *work,
 			read_bar(work, entry->addr, &work->target_after);
 			return table_failure(work, "host", entry, ret);
 		}
+	}
+	if (work->family->baked) {
+		u32 readout = 0;
+
+		if (read_bar(work, GU_FEAT_READOUT_1_OFFSET, &readout) ||
+		    inaccessible(readout))
+			return GU_RESULT(-ENODEV);
+		dev_dbg(&work->pdev->dev, "selectors applied: readout1=%#x expected_fields=0\n",
+			 readout);
+		if (readout & GU_SPEED_READOUT_MASK)
+			return GU_RESULT(-EIO);
 	}
 	return 0;
 }
@@ -1236,6 +1365,19 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 	work->state = GU_QUIESCED;
 	if (ss0 != GU_SS0_UNLOCK || ss1 != GU_SS1_UNLOCK)
 		return GU_RESULT(-EIO);
+	if (work->family->baked) {
+		/* The FEAT PLM override must survive the FLR: the selectors it
+		 * unlocked stay effective for the stock driver. */
+		u32 readout = 0;
+
+		if (plm != ~0u) {
+			dev_err(&work->pdev->dev, "post-FLR FEAT PLM lost: %#x\n", plm);
+			return GU_RESULT(-EIO);
+		}
+		if (read_bar(work, GU_FEAT_READOUT_1_OFFSET, &readout) ||
+		    inaccessible(readout) || (readout & GU_SPEED_READOUT_MASK))
+			return GU_RESULT(-EIO);
+	}
 	return 0;
 }
 
@@ -1256,7 +1398,7 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 	work->card = device->recipe;
 	work->load = device->firmware;
 	work->family = work->card->writes;
-	assets = work->load->direct ? &shared->ga100 : &shared->ga10x;
+	assets = &shared->families[work->load->slot];
 	if (!assets->prepared || assets->error) {
 		ret = assets->prepared ? assets->error : -EINVAL;
 		pci_dev_put(work->pdev);
@@ -1265,14 +1407,15 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 	}
 	work->gsp_fw = assets->gsp;
 	work->boot_fw = assets->boot;
+	work->booter_fw = assets->booter;
+	work->loader_fw = work->load->direct ? shared->loader : NULL;
 	work->image_span = assets->image_span;
 	work->sig_span = assets->sig_span;
 	work->boot_desc = assets->boot_desc;
 	work->radix = assets->radix;
-	work->booter_fw = shared->booter;
-	work->loader_fw = work->load->direct ? shared->loader : NULL;
-	work->booter_hdr = shared->booter_hdr;
-	work->booter_image_size = GU_BOOTER_IMAGE_SIZE;
+	work->booter_hdr = assets->booter_hdr;
+	work->booter_image_size = work->load->booter_image_size;
+	work->payload_size = work->load->payload_size;
 	dev_dbg(&pdev->dev, "recipe selection: device=%#x family=%s privileged=%zu host=%zu direct=%u\n",
 		 pdev->device, work->family->name, work->family->privileged.count,
 		 work->family->host.count, work->load->direct);
@@ -1306,7 +1449,9 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 		ret = unlock_transaction_fwsec(work);
 	if (!ret)
 		ret = publish_signature(work);
-	if (!ret)
+	if (!ret && work->family->baked)
+		ret = run_baked_writes(work, &work->family->privileged);
+	if (!ret && !work->family->baked)
 		ret = run_privileged_writes(work, &work->family->privileged);
 	if (!ret)
 		ret = restore_stock_signature(work);

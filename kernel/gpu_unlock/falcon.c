@@ -163,15 +163,25 @@ int gu_falcon_reset(const struct gu_falcon_io *io, const struct gu_falcon_engine
 	return 0;
 }
 
+/* s_dmaTransfer_GA102 moves ceil(size/256) blocks, so the length need not be
+ * a multiple of the block size: the last block reads up to 255 bytes past
+ * it. AD10x's FWSEC DMEM (0xd80) is such a length. */
+static u64 falcon_dma_span(u32 size)
+{
+	return ((u64)size + 255) & ~255ull;
+}
+
 /* DMATRFMOFFS is 24 bits, FBOFFS is 32 bits, and BASE is 49 bits.
  * Reject truncation/wrap before submitting any part of a transfer. */
 static bool falcon_dma_valid(u32 dest, u32 mem_off, dma_addr_t src, u32 size)
 {
-	return size && !((size | dest | mem_off | src) & 255) &&
-		(u64)dest + size <= (1ull << 24) &&
-		(u64)mem_off + size <= (1ull << 32) &&
+	u64 span = falcon_dma_span(size);
+
+	return size && !((dest | mem_off | src) & 255) &&
+		(u64)dest + span <= (1ull << 24) &&
+		(u64)mem_off + span <= (1ull << 32) &&
 		src < (1ull << 49) &&
-		(u64)mem_off + size <= (1ull << 49) - src;
+		(u64)mem_off + span <= (1ull << 49) - src;
 }
 
 int gu_falcon_dma(const struct gu_falcon_io *io, u32 base, u32 dest, u32 mem_off,

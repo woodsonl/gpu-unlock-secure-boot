@@ -56,12 +56,13 @@ static const struct gu_card *counted_card_find(u16 device)
 const struct gpu_unlock_610_fw_desc *
 gpu_unlock_610_select_firmware(const struct gu_card *recipe)
 {
-	static const struct gpu_unlock_610_fw_desc direct = { .direct = true };
-	static const struct gpu_unlock_610_fw_desc hs = { .direct = false };
+	static const struct gpu_unlock_610_fw_desc direct = { .slot = GU_SLOT_GA100, .direct = true };
+	static const struct gpu_unlock_610_fw_desc hs = { .slot = GU_SLOT_GA10X, .direct = false };
+	static const struct gpu_unlock_610_fw_desc ad10x = { .slot = GU_SLOT_AD10X, .direct = false };
 
 	assert(recipe);
 	fake.selections++;
-	return recipe->direct_boot ? &direct : &hs;
+	return recipe->slot == GU_SLOT_GA100 ? &direct : recipe->slot == GU_SLOT_AD10X ? &ad10x : &hs;
 }
 
 /* Preparation, boot and every resume must receive the original context. */
@@ -71,7 +72,7 @@ static void check_context(const struct gu_device *device)
 
 	assert(index < device_count && device->recipe && device->firmware);
 	assert(device->recipe->device == device->pdev->device);
-	assert(device->firmware->direct == device->recipe->direct_boot);
+	assert(device->firmware->direct == (device->recipe->slot == GU_SLOT_GA100));
 	if (fake.contexts[index]) {
 		assert(fake.contexts[index] == device);
 		assert(fake.recipes[index] == device->recipe);
@@ -181,7 +182,7 @@ int gpu_unlock_610_load_shared(const struct gu_device *device, struct gpu_unlock
 	struct pci_dev *pdev = device->pdev;
 	bool direct = device->firmware->direct;
 	check_context(device);
-	struct gpu_unlock_610_firmware *assets = direct ? &shared->ga100 : &shared->ga10x;
+	struct gpu_unlock_610_firmware *assets = &shared->families[device->firmware->slot];
 
 	/* Even a cache hit must finish before the first worker is dispatched. */
 	assert(!fake.dispatching && !fake.in_flight);
@@ -196,17 +197,22 @@ int gpu_unlock_610_load_shared(const struct gu_device *device, struct gpu_unlock
 	if (assets->error)
 		return assets->error;
 	assets->gsp = fake_gsp;
-	shared->booter = fake_gsp;
+	assets->booter = fake_gsp;
 	fake.loaded = true;
 	return 0;
 }
 
 void gpu_unlock_610_release_shared(struct gpu_unlock_610_shared *shared)
 {
+	int slot, holding = 0;
+
 	pthread_mutex_lock(&fake_lock);
 	/* Only after every unlock has returned. */
 	assert(!fake.in_flight && fake.finished == fake.started);
-	assert(shared->booter == (fake.loaded ? fake_gsp : NULL));
+	for (slot = 0; slot < 3; slot++)
+		if (shared->families[slot].booter == fake_gsp)
+			holding = 1;
+	assert(holding == fake.loaded);
 	fake.releases++;
 	fake.loaded = false;
 	fake.dispatching = false;
@@ -223,10 +229,9 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 	int ret;
 
 	check_context(device);
-	const struct gpu_unlock_610_firmware *assets = device->firmware->direct ?
-		&shared->ga100 : &shared->ga10x;
+	const struct gpu_unlock_610_firmware *assets = &shared->families[device->firmware->slot];
 	assert(assets->prepared && !assets->error && assets->gsp == fake_gsp);
-	assert(shared->booter == fake_gsp);
+	assert(assets->booter == fake_gsp);
 	assert(pdev->locked && pthread_equal(pdev->owner, pthread_self()));
 	/* Unbound at boot; after resume only a card nvidia suspended. */
 	assert(resume ? pdev->driver == &nvidia_driver : !pdev->driver);

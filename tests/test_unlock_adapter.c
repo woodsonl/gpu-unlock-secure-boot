@@ -32,6 +32,7 @@ static struct {
     int apertures,regions;
     int bound,gfw_late,gfw_late_reads; /* resume: nvidia bound; GFW done after N reads */
     int deny_wpr, deny_reset, fail_write, fail_attempt, write_nohalt, mailbox_error, stale_halt;
+    int ad_marker_bad, ad_drop_wpr; /* boot_mode 5: AD10x baked-chain simulation */
     u32 fail_address;
     int corrupt_boot_bundle;
     const char *corrupt_asset;
@@ -157,6 +158,21 @@ void writel(u32 v,void *p) {
         }
         if(fake.boot_mode==2)regs[(GU_SEC2_BASE+0x100)/4]=~0u;
         if(fake.boot_mode==3){regs[(GU_SEC2_BASE+0x100)/4]=0x10;regs[(GU_SEC2_BASE+0x40)/4]=0x91;}
+        if(fake.boot_mode==5) {
+            /* The baked AD10x chain applies its whole write set in one launch.
+             * FBPA never takes the write on observed Ada parts. */
+            struct unlock_transaction_work *bw=last_work;
+            const struct gu_write_table *t=bw&&bw->family?&bw->family->privileged:NULL;
+            if(t)for(size_t e=0;e<t->count;e++){
+                if(t->entries[e].optional)continue;
+                if(!(fake.ad_drop_wpr&&t->entries[e].addr==0x1fa7c4))
+                    regs[t->entries[e].addr/4]=t->entries[e].value;
+            }
+            regs[(GU_SEC2_BASE+0x40)/4]=fake.ad_marker_bad?0x91:0x67b00001u;
+            regs[(GU_SEC2_BASE+0x100)/4]=fake.write_nohalt?2:0x10;
+            regs[GU_SEC2_RESET_PLM_OFFSET/4]=~0u;
+            regs[GU_WPR2_ADDR_LO_OFFSET/4]-=0x100;
+        }
     }
     if(off==0x1103c0 && (v&1) && !fake.flrs)regs[0x110100/4]=0;
     if(off==GU_SEC2_BASE+0x3c0 && (v&1)) {
@@ -238,7 +254,7 @@ int aperture_remove_conflicting_pci_devices(struct pci_dev *p,const char *n) {
     /* The framebuffer stays through FWSEC and Booter; it goes right before FLR.
      * After resume nvidia-drm already replaced it. */
     assert(!fake.flrs && !(fake.cmd&4) && !fake.bound);
-    if(full_active)assert(fake.starts==2);
+    if(full_active)assert(fake.starts==(last_work&&last_work->family->baked?1:2));
     fake.apertures++;return 0;
 }
 int pci_enable_device_mem(struct pci_dev *p) {fake.cmd|=2;return 0;}
@@ -288,16 +304,34 @@ static void check_published_image(void) {
     struct unlock_transaction_work *w=last_work;const u8 *meta=w->meta_cpu;
     assert((w->state == GU_PUBLISHED || w->state == GU_ACTIVE) && !fake.pins && (fake.cmd&4));
     assert(get64(meta)==GU_WPR_META_MAGIC && get64(meta+8)==1);
-    assert(get64(meta+72)==w->payload_dma && get64(meta+80)==GU_PAYLOAD_SIZE);
-    u8 expected[GU_PAYLOAD_SIZE];
-    const struct gu_reg_write *entry=&w->family->privileged.entries[w->write_index];
-    gu_payload_fill(expected,entry->addr,entry->value);
-    assert(!memcmp(w->payload_cpu,expected,GU_PAYLOAD_SIZE));
+    assert(get64(meta+72)==w->payload_dma && get64(meta+80)==w->payload_size);
+    if(w->family->baked) {
+        u8 expected[GU_PAYLOAD_SIZE_AD10X];
+        gu_payload_fill_ad10x(expected);
+        assert(!memcmp(w->payload_cpu,expected,GU_PAYLOAD_SIZE_AD10X));
+    } else {
+        u8 expected[GU_PAYLOAD_SIZE];
+        const struct gu_reg_write *entry=&w->family->privileged.entries[w->write_index];
+        gu_payload_fill(expected,entry->addr,entry->value);
+        assert(!memcmp(w->payload_cpu,expected,GU_PAYLOAD_SIZE));
+    }
     assert(regs[GU_WPR2_ADDR_LO_OFFSET/4]==w->frts_lo && regs[GU_WPR2_ADDR_HI_OFFSET/4]==w->frts_hi);
     assert(!fake.flrs && w->payload_dma==get64(meta+72));
-    assert(get64(meta+112)==0x5f5400000ull && get64(meta+136)==0x5fada0000ull);
-    assert(get64(meta+144)==0x5ffdfa000ull && get64(meta+152)==0x5ffe00000ull);
-    assert(get64(meta+168)==0x5fff00000ull && get64(meta+176)==0x600000000ull);
+    if(w->family->baked) {
+        /* The larger AD10x boot image shifts every reservation down. */
+        struct gpu_unlock_layout_in lin=(struct gpu_unlock_layout_in){.usable_fb=24ull<<30,
+            .vga_base=(24ull<<30)-(1ull<<20),.frts_size=1ull<<20,
+            .image_size=84226048,.boot_size=36864,.nonwpr_size=1ull<<20,.heap_request=88ull<<20};
+        struct gpu_unlock_layout_out lout;
+        assert(!gpu_unlock_layout(&lin,&lout));
+        assert(get64(meta+112)==lout.wpr_start && get64(meta+136)==lout.gsp_offset);
+        assert(get64(meta+144)==lout.boot_offset && get64(meta+152)==lout.frts_offset);
+        assert(get64(meta+168)==lout.wpr_end && get64(meta+176)==24ull<<30);
+    } else {
+        assert(get64(meta+112)==0x5f5400000ull && get64(meta+136)==0x5fada0000ull);
+        assert(get64(meta+144)==0x5ffdfa000ull && get64(meta+152)==0x5ffe00000ull);
+        assert(get64(meta+168)==0x5fff00000ull && get64(meta+176)==0x600000000ull);
+    }
     /* Independently walk the radix the way a firmware consumer does. Compare
      * every published image byte, including transitions across 512-entry tables. */
     u64 image_bytes=get64(meta+24);assert(image_bytes==84226048);
@@ -311,8 +345,12 @@ static void check_published_image(void) {
         for(size_t i=bytes;i<4096;i++)assert(!leaf[i]);
     }
     assert(!memcmp(w->boot_cpu,w->boot_fw->data,w->boot_desc.image_size));
-    /* The shared Booter has one signature; each device patches its own image. */
-    assert(!memcmp((u8 *)w->booter_cpu+35072,w->booter_fw->data+72+60160,384));
+    /* Each device patches its own Booter image; the AD10x bundle carries two
+     * signatures and the fuse selects the second one (version 0). */
+    if(w->family->baked)
+        assert(!memcmp((u8 *)w->booter_cpu+32272,w->booter_fw->data+72+56832,384));
+    else
+        assert(!memcmp((u8 *)w->booter_cpu+35072,w->booter_fw->data+72+60160,384));
 }
 static void check_restored_signature(void) {
     struct unlock_transaction_work *w=last_work;const u8 *meta=w->meta_cpu;
@@ -435,10 +473,17 @@ int main(int argc, char **argv) {
         setup(&w);
         u32 dest=bad==0?0xffff00:0, off=bad==1?0xffffff00:0;
         dma_addr_t src=bad==2?(1ull<<49)-256:0x100000;
-        u32 size=bad==3?257:512;
+        u32 size=bad==3?0:512;
         if(bad==4)src++;
         assert(gu_falcon_dma(&io,GU_SEC2_BASE,dest,off,src,size,0x614)==-EINVAL);
         assert(!fake.writes);
+    }
+    /* s_dmaTransfer_GA102 moves ceil(size/256) blocks: a non-multiple length
+     * like AD10x's 0xd80 FWSEC DMEM is legal and programs one extra block. */
+    {
+        setup(&w);
+        assert(!gu_falcon_dma(&io,GU_SEC2_BASE,0,0,0x100000,3456,0x614));
+        assert(fake.dma_commands==14);
     }
     {
         const struct gu_falcon_engine eng={GU_SEC2_BASE,GU_SEC2_FBIF_BASE,GU_SEC2_FALCON2_BASE};
@@ -450,7 +495,7 @@ int main(int argc, char **argv) {
         evidence_empty(&evidence);
         assert(!fake.writes);
         /* Bad DMEM geometry must not leave an already-submitted IMEM DMA. */
-        program.code_va=0;program.data_size=257;
+        program.code_va=0;program.data_pa=0x1000000;
         evidence=(struct gu_falcon_evidence){true,true,true,true,true};
         assert(gu_falcon_hs(&io,&eng,&program,&evidence)==-EINVAL);
         evidence_empty(&evidence);
@@ -610,6 +655,7 @@ int main(int argc, char **argv) {
         struct unlock_transaction_page page={.dma=0x200000};
         u8 metadata[GU_WPR_META_SIZE], stock[4096], before[GU_WPR_META_SIZE];
         w.meta_cpu=metadata;w.stock_cpu=stock;w.stock_dma=0x400000;w.stock_size=4096;
+        w.payload_size=GU_PAYLOAD_SIZE;
         w.payload_dma=0x300000;w.boot_dma=0x500000;w.pages=&page;w.pages_allocated=1;
         w.layout_in=(struct gpu_unlock_layout_in){.usable_fb=24ull<<30,
             .vga_base=(24ull<<30)-(1ull<<20),.frts_size=1ull<<20,
@@ -649,7 +695,7 @@ int main(int argc, char **argv) {
     for(int mode=0;mode<16;mode++) {
         setup(&w);
         u8 payload[GU_PAYLOAD_SIZE],metadata[GU_WPR_META_SIZE]={0};
-        w.payload_cpu=payload;w.meta_cpu=metadata;w.payload_dma=0x100100000ull;
+        w.payload_cpu=payload;w.meta_cpu=metadata;w.payload_size=GU_PAYLOAD_SIZE;w.payload_dma=0x100100000ull;
         w.meta_dma=0x100200000ull;
         w.master=w.firmware_started=true;w.state=GU_PUBLISHED;
         w.frts_saved=true;w.frts_lo=0x2000;w.frts_hi=0x2ff0;
@@ -657,7 +703,7 @@ int main(int argc, char **argv) {
             .os_data_off=512,.os_data_size=256,.patch_loc=512,.engine_id=1,.ucode_id=3};
         w.booter_dma=0x100000;
         const struct gu_reg_write custom[]={
-            {0x1fa7cc,0xfffff0ff},{0x823804,~0u},{0x823804,~0u},{0x9a0148,~0u}};
+            {0x1fa7cc,0xfffff0ff,false},{0x823804,~0u,false},{0x823804,~0u,false},{0x9a0148,~0u,false}};
         const struct gu_write_table table=GU_WRITE_TABLE(custom);
         if(mode==1)fake.deny_reset=1;
         if(mode==2)fake.deny_wpr=1;
@@ -692,7 +738,7 @@ int main(int argc, char **argv) {
             int starts=fake.starts;
             const struct gu_write_table empty={0};
             assert(!run_host_writes(&w,&empty) && fake.starts==starts);
-            const struct gu_reg_write host[]={ {0x82381c,0x88888888},{0x823820,8} };
+            const struct gu_reg_write host[]={ {0x82381c,0x88888888,false},{0x823820,8,false} };
             const struct gu_write_table host_table=GU_WRITE_TABLE(host);
             int host_ret=run_host_writes(&w,&host_table);
             assert(host_ret==(mode==14?-EIO:0) && fake.starts==starts);
@@ -709,7 +755,7 @@ int main(int argc, char **argv) {
     for(unsigned int count=2;count<=12;count=count==2?3:count==3?12:13) {
         setup(&w);
         u8 payload[GU_PAYLOAD_SIZE], metadata[GU_WPR_META_SIZE]={0};
-        w.payload_cpu=payload;w.meta_cpu=metadata;w.payload_dma=0x300000;w.meta_dma=0x400000;
+        w.payload_cpu=payload;w.meta_cpu=metadata;w.payload_size=GU_PAYLOAD_SIZE;w.payload_dma=0x300000;w.meta_dma=0x400000;
         w.master=w.firmware_started=true;w.state=GU_PUBLISHED;
         w.frts_saved=true;w.frts_lo=0x2000;w.frts_hi=0x2ff0;
         w.booter_hdr=(struct gpu_unlock_booter_hdr){.app_code_off=256,.app_code_size=256,
@@ -721,7 +767,7 @@ int main(int argc, char **argv) {
     /* Failed FLR/reset/BAR checks retain allocations; success excludes fetches. */
     for(int failure=0;failure<10;failure++) {
         setup(&w);w.firmware_started=true;w.original_cmd=2;w.cmd_valid=true;
-        w.payload_cpu=dma_alloc_coherent(&dev.dev,GU_PAYLOAD_SIZE,&w.payload_dma,0);
+        w.payload_cpu=dma_alloc_coherent(&dev.dev,GU_PAYLOAD_SIZE,&w.payload_dma,0);w.payload_size=GU_PAYLOAD_SIZE;
         fake.fail_reset=(failure<3 || failure==8)?failure:0;fake.bar_bad=failure==3;
         fake.pending=failure==4?PCI_EXP_DEVSTA_TRPND:0;
         fake.lost_identity=failure==5;fake.corrupt_selector=failure==6?1:failure==9?2:0;fake.alien_wpr=failure==7;
@@ -855,7 +901,7 @@ int main(int argc, char **argv) {
             int prepared_requests=fake.fw_requests;
             struct gpu_unlock_610_shared snapshot=shared;
             u8 before[3][SHA256_DIGEST_SIZE],after[SHA256_DIGEST_SIZE];
-            const struct firmware *images[]={shared.ga10x.gsp,shared.ga10x.boot,shared.booter};
+            const struct firmware *images[]={shared.families[GU_SLOT_GA10X].gsp,shared.families[GU_SLOT_GA10X].boot,shared.families[GU_SLOT_GA10X].booter};
             if(!scenario)
                 for(unsigned i=0;i<ARRAY_SIZE(images);i++)sha256(images[i]->data,images[i]->size,before[i]);
             if(!ret)ret=gpu_unlock_610_unlock(&device,&shared,bound);
@@ -970,24 +1016,25 @@ int main(int argc, char **argv) {
         struct gpu_unlock_610_shared cached={0};
         struct gu_device device=resolve_device(&dev);
         assert(!gpu_unlock_610_load_shared(&device,&cached) && fake.fw_requests==4);
-        const struct firmware *booter=cached.booter;
-        assert(booter && cached.booter_hdr.patch_loc==35072);
+        const struct firmware *booter=cached.families[GU_SLOT_GA10X].booter;
+        assert(booter && cached.families[GU_SLOT_GA10X].booter_hdr.patch_loc==35072);
         struct pci_dev other=dev;
         other.device=0x2484;
         struct gu_device other_device=resolve_device(&other);
         assert(!gpu_unlock_610_load_shared(&other_device,&cached) && fake.fw_requests==4);
         other.device=0x20c2;
         other_device=resolve_device(&other);
-        assert(!gpu_unlock_610_load_shared(&other_device,&cached) && fake.fw_requests==8);
+        /* GA100 requests its own Booter copy plus the loader: five assets. */
+        assert(!gpu_unlock_610_load_shared(&other_device,&cached) && fake.fw_requests==9);
         const struct firmware *loader=cached.loader;
-        assert(loader && cached.booter==booter);
-        assert(!gpu_unlock_610_load_shared(&other_device,&cached) && fake.fw_requests==8);
+        assert(loader && cached.families[GU_SLOT_GA100].booter);
+        assert(!gpu_unlock_610_load_shared(&other_device,&cached) && fake.fw_requests==9);
         struct unlock_transaction_work separate[2]={0};
         for(int i=0;i<2;i++) {
             separate[i].pdev=i?&other:&dev;
             separate[i].bar=regs;separate[i].bar_len=sizeof(regs);separate[i].mapped=true;
             separate[i].booter_fw=booter;separate[i].loader_fw=loader;
-            separate[i].booter_hdr=cached.booter_hdr;
+            separate[i].booter_hdr=cached.families[GU_SLOT_GA10X].booter_hdr;
             separate[i].booter_image_size=GU_BOOTER_IMAGE_SIZE;
             separate[i].booter_cpu=dma_alloc_coherent(&separate[i].pdev->dev,GU_BOOTER_IMAGE_SIZE,&separate[i].booter_dma,0);
             memcpy(separate[i].booter_cpu,booter->data+72,GU_BOOTER_IMAGE_SIZE);
@@ -996,10 +1043,12 @@ int main(int argc, char **argv) {
         assert(separate[0].booter_dma!=separate[1].booter_dma);
         ((u8 *)separate[0].booter_cpu)[0]^=1;
         assert(((u8 *)separate[1].booter_cpu)[0]==booter->data[72]);
-        assert(!unlock_transaction_unwind(&separate[0]) && fake.fw_live==6);
-        assert(!unlock_transaction_unwind(&separate[1]) && fake.fw_live==6 && !fake.live);
+        assert(!unlock_transaction_unwind(&separate[0]) && fake.fw_live==7);
+        assert(!unlock_transaction_unwind(&separate[1]) && fake.fw_live==7 && !fake.live);
         gpu_unlock_610_release_shared(&cached);
-        assert(!fake.fw_live && !cached.booter && !cached.loader && !cached.ga10x.gsp && !cached.ga100.gsp);
+        assert(!fake.fw_live && !cached.loader && !cached.families[GU_SLOT_GA10X].gsp &&
+            !cached.families[GU_SLOT_GA100].gsp && !cached.families[GU_SLOT_GA10X].booter &&
+            !cached.families[GU_SLOT_GA100].booter && !cached.families[GU_SLOT_AD10X].gsp);
         puts("shared Booter/loader ownership and private DMA buffers PASS");
 
         /* Failure at every family request leaves the other completed set usable.
@@ -1017,8 +1066,8 @@ int main(int argc, char **argv) {
                     struct gpu_unlock_610_shared mixed={0};
                     struct gu_device healthy_device=resolve_device(&dev);
                     assert(!gpu_unlock_610_load_shared(&healthy_device,&mixed));
-                    struct gpu_unlock_610_firmware *healthy=healthy_direct?&mixed.ga100:&mixed.ga10x;
-                    struct gpu_unlock_610_firmware *failed=healthy_direct?&mixed.ga10x:&mixed.ga100;
+                    struct gpu_unlock_610_firmware *healthy=healthy_direct?&mixed.families[GU_SLOT_GA100]:&mixed.families[GU_SLOT_GA10X];
+                    struct gpu_unlock_610_firmware *failed=healthy_direct?&mixed.families[GU_SLOT_GA10X]:&mixed.families[GU_SLOT_GA100];
                     struct gpu_unlock_610_firmware saved=*healthy;
                     int live_before=fake.fw_live;
                     other=dev;other.device=healthy_direct?0x2204:0x20c2;
@@ -1042,7 +1091,7 @@ int main(int argc, char **argv) {
         device=resolve_device(&dev);
         fake.corrupt_boot_bundle=1;
         assert(gpu_unlock_610_load_shared(&device,&cached)==-EINVAL);
-        assert(!cached.booter && !cached.ga10x.gsp && fake.fw_live==0);
+        assert(!cached.families[GU_SLOT_GA10X].booter && !cached.families[GU_SLOT_GA10X].gsp && fake.fw_live==0);
         fake.corrupt_boot_bundle=0;
         /* Failed preparation stays failed until the next coordination round. */
         assert(gpu_unlock_610_load_shared(&device,&cached)==-EINVAL && fake.fw_requests==4);
@@ -1051,6 +1100,55 @@ int main(int argc, char **argv) {
         gpu_unlock_610_release_shared(&cached);
         assert(!fake.fw_live && fake.cache_records==fake.cache_released);
         puts("pinned firmware full BF16 transactions passed under mocked hardware");
+    }
+    /* Full AD10x (RTX 4080 SUPER) transactions: the baked chain applies its
+     * whole write set in a single Booter launch. */
+    for(int mode=0;mode<3;mode++) {
+        setup(&w);
+        load_rom(argv[1]);
+        dev.device=0x2702;regs[0]=0x193000a1;
+        regs[0x1183a4/4]=0x6000;regs[0x625f04/4]=1;regs[0x1fa7c8/4]=0x45cb8f;
+        regs[0x1fa82c/4]=0x100000;regs[0x1fa830/4]=0x5cffff0;
+        regs[GU_GFW_PLM_OFFSET/4]=1;regs[GU_GFW_BOOT_OFFSET/4]=0xff;
+        regs[GU_GFW_CPUCTL_OFFSET/4]=0x10;
+        regs[GU_FEAT_PLM_OFFSET/4]=0xffffff8f; /* consumer cold gate */
+        regs[GU_FEAT_SS0_OFFSET/4]=0x44023025;regs[GU_FEAT_SS1_OFFSET/4]=0x7;
+        fake.fwsec_wpr=1;
+        fake.fwsec_wpr_lo=(u32)(0x5ffe00000ull>>12)<<4;
+        fake.fwsec_wpr_hi=(u32)(0x5ffeff000ull>>12)<<4;
+        regs[(GU_FUSE_SEC2_UCODE1+2*4)/4]=1;
+        if(strcmp(argv[1],"-"))regs[(0x8241c0+8*4)/4]=1;
+        fake.boot_mode=5;
+        if(mode==1)fake.ad_marker_bad=1;
+        if(mode==2)fake.ad_drop_wpr=1;
+        struct gpu_unlock_610_shared shared={0};last_work=NULL;
+        struct gu_device device=resolve_device(&dev);
+        full_active=true;
+        int ret=gpu_unlock_610_load_shared(&device,&shared);
+        assert(fake.fw_requests==4);
+        if(!ret)ret=gpu_unlock_610_unlock(&device,&shared,false);
+        gpu_unlock_610_release_shared(&shared);
+        full_active=false;
+        if(!mode) {
+            assert(!ret && fake.gsp_starts==1 && fake.starts==1 && fake.flrs==1 && !fake.pins);
+            assert(fake.selector_writes==1 && fake.ss1_writes==1 && fake.apertures==1);
+            assert(regs[GU_FEAT_SS0_OFFSET/4]==0x88888888 && regs[GU_FEAT_SS1_OFFSET/4]==0x8);
+            assert(regs[GU_FEAT_PLM_OFFSET/4]==~0u);
+            assert(regs[GU_WPR_CFG_PLM_OFFSET/4]==0xfffff0ff && regs[GU_WPR_PLM_OFFSET/4]==~0u);
+            assert(!regs[GU_FBPA_PLM_OFFSET/4]); /* write observed not taking: tolerated */
+            assert(!regs[GU_FEAT_READOUT_1_OFFSET/4]);
+            assert(fake.cache_records==4 && fake.cache_released==4);
+        } else {
+            assert(ret);
+            if(mode==1)assert(strstr(fake.log,"invocation failed") || strstr(fake.log,"completion"));
+            if(mode==2)assert(strstr(fake.log,"readback-exhausted") || strstr(fake.log,"readback"));
+            assert(last_work->retained && fake.pins==1 && fake.live>0);
+            last_work->firmware_started=false;
+            assert(!unlock_transaction_unwind(last_work));
+            pci_dev_put(last_work->pdev);free(last_work);
+        }
+        assert(!fake.live && !fake.fw_live && dev.refs==1 && fake.cache_records==fake.cache_released);
+        printf("full AD10x transaction mode %d: error=%d PASS\n",mode,ret);
     }
     puts("actual unlock_transaction radix, early-PLM and reset/retention checks passed");
 }

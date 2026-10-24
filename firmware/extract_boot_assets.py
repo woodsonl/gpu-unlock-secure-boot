@@ -93,6 +93,8 @@ PINNED = {
     'g_bindata_kgspGetBinArchiveBooterLoadUcode_GA100.c': '49fb8759c238ba32308ed604d5932d5cb2e0f496650063fbc064bbbdd4fdfaf2',
     'g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c': '9546d42c42181ec9b7ab7f9759c22180a5c31e22c592d5925a16fa85079e2700',
     'g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c': '35e5aa9075ad3898b6022ffd5820c953d809caa7dabd530cfc1a83dc2a67c5bd',
+    'g_bindata_kgspGetBinArchiveBooterLoadUcode_AD102.c': '0504f640bc36d03c3b617b1d80cf6eee1c8022cdfffb52ed22405aaa316a1460',
+    'g_bindata_kgspGetBinArchiveGspRmBoot_AD102.c': 'da110719ed6b680f26f3f7158f6731d1ff20fa859857238e23ac4935bd4cd91c',
 }
 
 
@@ -119,6 +121,18 @@ def extract_assets(source_root: Path, output: Path) -> None:
     ga100_boot = inputs['g_bindata_kgspGetBinArchiveGspRmBoot_GA100.c']
     blobs['gsp_boot_ga100.bin'] = _array_bytes(ga100_boot, 'UCODE_IMAGE')[0]
     blobs['gsp_boot_desc_ga100.bin'] = _array_bytes(ga100_boot, 'UCODE_DESC')[0]
+    # 610.43.03 routes AD102/AD103/AD104/AD106/AD107 through the same AD102
+    # Booter archive; one asset set covers the family.
+    ad10x_boot = inputs['g_bindata_kgspGetBinArchiveGspRmBoot_AD102.c']
+    ad10x_image = _array_bytes(ad10x_boot, 'UCODE_IMAGE_PROD')[0]
+    ad10x_desc = _array_bytes(ad10x_boot, 'UCODE_DESC_PROD')[0]
+    ad10x_fields = struct.unpack('<21I', ad10x_desc)
+    if (len(ad10x_desc) != 84 or ad10x_fields[0] != 5 or ad10x_fields[14] != 1 or
+            ad10x_fields[19] != len(ad10x_image) or ad10x_fields[20] != 0):
+        raise ValueError('unsupported AD10x bootloader descriptor')
+    blobs['booter_load_ad102.bin'] = build_bundle(inputs['g_bindata_kgspGetBinArchiveBooterLoadUcode_AD102.c'])
+    blobs['gsp_boot_ad102.bin'] = ad10x_image
+    blobs['gsp_boot_desc_ad102.bin'] = ad10x_desc
     loader = inputs['g_bindata_ksec2GetBinArchiveBlUcode_TU102.c']
     if not re.search(r'UCODE_DESC_data\s*=\s*\{\s*0xfd,\s*0,\s*\{\s*0x0,\s*0x200,\s*0x200,\s*0x100\s*}', loader):
         raise ValueError('unsupported generic loader descriptor')

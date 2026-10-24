@@ -81,6 +81,10 @@
 #define GU_PJTAG_SEC_PLM_OFFSET       0x0000c848u
 #define GU_FEAT_SS0_OFFSET            0x0082381cu
 #define GU_FEAT_SS1_OFFSET            0x00823820u
+/* FEATURE_READOUT_1: nine 3-bit effective speed fields; zero once every
+ * override is in effect. */
+#define GU_FEAT_READOUT_1_OFFSET      0x00823818u
+#define GU_SPEED_READOUT_MASK         0x07ffffffu
 /* SS0 has eight 4-bit fields; SS1 has one. Value 8 selects full rate. */
 #define GU_SS0_UNLOCK                 0x88888888u
 #define GU_SS1_UNLOCK                 0x8u

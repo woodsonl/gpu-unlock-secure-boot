@@ -20,13 +20,47 @@
 #define BOOT_GA100_FILE "gpu-unlock/610.43.03/gsp_boot_ga100.bin"
 #define BOOT_DESC_GA100_FILE "gpu-unlock/610.43.03/gsp_boot_desc_ga100.bin"
 #define FALCON_LOADER_FILE "gpu-unlock/610.43.03/falcon_loader.bin"
+#define SEC2_BOOTER_AD10X_FILE "gpu-unlock/610.43.03/booter_load_ad102.bin"
+#define GSP_BOOT_AD10X_FILE "gpu-unlock/610.43.03/gsp_boot_ad102.bin"
+#define GSP_BOOT_DESC_AD10X_FILE "gpu-unlock/610.43.03/gsp_boot_desc_ad102.bin"
+
+/* Pinned signed GA100 Booter geometry; the GA100 image also launches GA10x. */
+static const struct gpu_unlock_booter_hdr ga100_booter_hdr = {
+	.os_code_off = 0, .os_code_size = 256,
+	.os_data_off = 34560, .os_data_size = 25600,
+	.num_apps = 1, .app_code_off = 256, .app_code_size = 34304,
+	.app_data_off = 256, .app_data_size = 0, .patch_loc = 35072,
+	.ucode_id = 3, .engine_id = 1, .num_sigs = 1, .sig_bytes = 384,
+};
+/* Pinned signed AD102 Booter geometry, 610.43.03. */
+static const struct gpu_unlock_booter_hdr ad10x_booter_hdr = {
+	.os_code_off = 0, .os_code_size = 256,
+	.os_data_off = 32256, .os_data_size = 24576,
+	.num_apps = 1, .app_code_off = 256, .app_code_size = 32000,
+	.app_data_off = 256, .app_data_size = 0, .patch_loc = 32272,
+	.ucode_id = 3, .engine_id = 1, .num_sigs = 2, .sig_bytes = 768,
+};
 static const struct gpu_unlock_610_fw_desc ga100_load = {
 	.gsp = GSP_GA100_FILE, .boot = BOOT_GA100_FILE, .desc = BOOT_DESC_GA100_FILE,
-	.signature_section = ".fwsignature_ga100", .boot_size = 4096, .direct = true,
+	.signature_section = ".fwsignature_ga100", .boot_size = 4096,
+	.booter = SEC2_BOOTER_FILE, .booter_hdr = &ga100_booter_hdr,
+	.booter_image_size = GU_BOOTER_IMAGE_SIZE, .payload_size = GU_PAYLOAD_SIZE,
+	.slot = GU_SLOT_GA100, .direct = true,
 };
 static const struct gpu_unlock_610_fw_desc ga10x_load = {
 	.gsp = GSP_FILE, .boot = GSP_BOOT_FILE, .desc = GSP_BOOT_DESC_FILE,
-	.signature_section = ".fwsignature_ga10x", .boot_size = 24576, .direct = false,
+	.signature_section = ".fwsignature_ga10x", .boot_size = 24576,
+	.booter = SEC2_BOOTER_FILE, .booter_hdr = &ga100_booter_hdr,
+	.booter_image_size = GU_BOOTER_IMAGE_SIZE, .payload_size = GU_PAYLOAD_SIZE,
+	.slot = GU_SLOT_GA10X, .direct = false,
+};
+static const struct gpu_unlock_610_fw_desc ad10x_load = {
+	.gsp = GSP_FILE, .boot = GSP_BOOT_AD10X_FILE, .desc = GSP_BOOT_DESC_AD10X_FILE,
+	.signature_section = ".fwsignature_ga10x", .boot_size = 36864,
+	.booter = SEC2_BOOTER_AD10X_FILE, .booter_hdr = &ad10x_booter_hdr,
+	.booter_image_size = GU_BOOTER_IMAGE_SIZE_AD10X,
+	.payload_size = GU_PAYLOAD_SIZE_AD10X,
+	.slot = GU_SLOT_AD10X, .direct = false,
 };
 
 const struct gpu_unlock_610_fw_desc *
@@ -34,7 +68,14 @@ gpu_unlock_610_select_firmware(const struct gu_card *recipe)
 {
 	if (!recipe)
 		return NULL;
-	return recipe->direct_boot ? &ga100_load : &ga10x_load;
+	switch (recipe->slot) {
+	case GU_SLOT_GA100:
+		return &ga100_load;
+	case GU_SLOT_AD10X:
+		return &ad10x_load;
+	default:
+		return &ga10x_load;
+	}
 }
 
 /* CONFIG_FW_CACHE attaches name records to devres even though this is not
@@ -70,8 +111,10 @@ static int request_scoped(struct device *dev, const struct firmware **fw, const 
 	return ret;
 }
 
-static int validate_booter(const struct firmware *fw, struct gpu_unlock_booter_hdr *out)
+static int validate_booter(const struct gpu_unlock_610_fw_desc *load,
+			   const struct firmware *fw, struct gpu_unlock_booter_hdr *out)
 {
+	const struct gpu_unlock_booter_hdr *pinned = load->booter_hdr;
 	const u8 *data;
 	u32 magic, version, image_size, sig_bytes;
 	struct gpu_unlock_booter_hdr hdr;
@@ -87,16 +130,10 @@ static int validate_booter(const struct firmware *fw, struct gpu_unlock_booter_h
 	memcpy(&image_size, data + 8 + sizeof(hdr), sizeof(image_size));
 	memcpy(&sig_bytes, data + 12 + sizeof(hdr), sizeof(sig_bytes));
 	if (!hdr.ucode_id || hdr.num_apps != 1 || sig_bytes != hdr.sig_bytes ||
-	    image_size != GU_BOOTER_IMAGE_SIZE ||
-	    fw->size != 72u + image_size + sig_bytes)
-		return GU_DIAG(-EINVAL);
-	/* Pinned signed GA100 Booter geometry, used by both launch paths. */
-	if (hdr.ucode_id != 3 || hdr.engine_id != 1 || hdr.num_sigs != 1 ||
-	    sig_bytes != GU_BOOTER_SIG_TOTAL || hdr.os_code_off != 0 ||
-	    hdr.os_code_size != 256 || hdr.os_data_off != 34560 ||
-	    hdr.os_data_size != 25600 || hdr.app_code_off != 256 ||
-	    hdr.app_code_size != 34304 || hdr.app_data_off != 256 ||
-	    hdr.app_data_size != 0 || hdr.patch_loc != 35072)
+	    image_size != load->booter_image_size ||
+	    fw->size != 72u + image_size + sig_bytes ||
+	    sig_bytes != pinned->num_sigs * GU_BOOTER_SIG_TOTAL ||
+	    memcmp(&hdr, pinned, sizeof(hdr)))
 		return GU_DIAG(-EINVAL);
 	*out = hdr;
 	return 0;
@@ -106,6 +143,7 @@ static void release_family(struct gpu_unlock_610_firmware *assets)
 {
 	release_firmware(assets->boot);
 	release_firmware(assets->gsp);
+	release_firmware(assets->booter);
 	memset(assets, 0, sizeof(*assets));
 }
 
@@ -115,8 +153,7 @@ static int prepare_family(struct pci_dev *pdev, struct gpu_unlock_610_firmware *
 	const struct firmware *desc = NULL;
 	int ret;
 
-	ret = request_scoped(&pdev->dev, &assets->gsp,
-			     load->gsp);
+	ret = request_scoped(&pdev->dev, &assets->gsp, load->gsp);
 	if (ret)
 		return ret;
 	ret = gpu_unlock_elf_section(assets->gsp->data, assets->gsp->size,
@@ -148,7 +185,12 @@ static int prepare_family(struct pci_dev *pdev, struct gpu_unlock_610_firmware *
 		assets->boot_desc.image_size, assets->boot_desc.code_offset,
 		assets->boot_desc.data_offset, assets->boot_desc.manifest_offset, ret);
 	release_firmware(desc);
-	return ret;
+	if (ret)
+		return ret;
+	ret = request_scoped(&pdev->dev, &assets->booter, load->booter);
+	if (ret)
+		return ret;
+	return validate_booter(load, assets->booter, &assets->booter_hdr);
 }
 
 int gpu_unlock_610_load_shared(const struct gu_device *device, struct gpu_unlock_610_shared *shared)
@@ -156,29 +198,17 @@ int gpu_unlock_610_load_shared(const struct gu_device *device, struct gpu_unlock
 	struct pci_dev *pdev = device->pdev;
 	const struct gpu_unlock_610_fw_desc *load = device->firmware;
 	struct gpu_unlock_610_firmware *assets;
-	const struct firmware *booter = NULL, *loader = NULL;
+	const struct firmware *loader = NULL;
 	int ret;
 
 	if (!device->recipe || !load)
 		return -ENODEV;
-	assets = load->direct ? &shared->ga100 : &shared->ga10x;
+	assets = &shared->families[load->slot];
 	if (assets->prepared)
 		return assets->error;
 	ret = prepare_family(pdev, assets, load);
 	if (ret)
 		goto out;
-	if (!shared->booter) {
-		ret = request_scoped(&pdev->dev, &booter, SEC2_BOOTER_FILE);
-		if (ret)
-			goto out;
-		ret = validate_booter(booter, &shared->booter_hdr);
-		if (ret) {
-			dev_err(&pdev->dev, "invalid SEC2 Booter bundle: error=%d\n", ret);
-			release_firmware(booter);
-			goto out;
-		}
-		shared->booter = booter;
-	}
 	if (load->direct && !shared->loader) {
 		ret = request_scoped(&pdev->dev, &loader, FALCON_LOADER_FILE);
 		if (ret)
@@ -201,18 +231,21 @@ out:
 
 void gpu_unlock_610_release_shared(struct gpu_unlock_610_shared *shared)
 {
-	release_family(&shared->ga100);
-	release_family(&shared->ga10x);
+	release_family(&shared->families[GU_SLOT_GA100]);
+	release_family(&shared->families[GU_SLOT_GA10X]);
+	release_family(&shared->families[GU_SLOT_AD10X]);
 	release_firmware(shared->loader);
-	release_firmware(shared->booter);
 	memset(shared, 0, sizeof(*shared));
 }
 
 MODULE_FIRMWARE(SEC2_BOOTER_FILE);
+MODULE_FIRMWARE(SEC2_BOOTER_AD10X_FILE);
 MODULE_FIRMWARE(FALCON_LOADER_FILE);
 MODULE_FIRMWARE(GSP_FILE);
 MODULE_FIRMWARE(GSP_BOOT_FILE);
 MODULE_FIRMWARE(GSP_BOOT_DESC_FILE);
+MODULE_FIRMWARE(GSP_BOOT_AD10X_FILE);
+MODULE_FIRMWARE(GSP_BOOT_DESC_AD10X_FILE);
 MODULE_FIRMWARE(GSP_GA100_FILE);
 MODULE_FIRMWARE(BOOT_GA100_FILE);
 MODULE_FIRMWARE(BOOT_DESC_GA100_FILE);

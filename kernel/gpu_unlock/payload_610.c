@@ -17,3 +17,13 @@ void gu_payload_fill(u8 *image, u32 address, u32 value)
 	put32(image, 0xf754, value);
 	put32(image, 0xf76c, address);
 }
+
+void gu_payload_fill_ad10x(u8 *image)
+{
+	u32 offset;
+	for (offset = 0; offset < GU_PAYLOAD_SIZE_AD10X; offset += 4)
+		put32(image, offset, 0x19c);
+#define GU_PAYLOAD_WORD(offset, value) put32(image, offset, value);
+#include "payload_words_ad10x.h"
+#undef GU_PAYLOAD_WORD
+}

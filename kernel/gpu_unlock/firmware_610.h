@@ -8,29 +8,32 @@
 struct firmware;
 /* Immutable family format/launch descriptor, selected only for a known recipe. */
 struct gpu_unlock_610_fw_desc {
-	const char *gsp, *boot, *desc, *signature_section;
-	u32 boot_size;
+	const char *gsp, *boot, *desc, *signature_section, *booter;
+	u32 boot_size, booter_image_size, payload_size;
+	const struct gpu_unlock_booter_hdr *booter_hdr; /* pinned geometry */
+	u8 slot; /* index into gpu_unlock_610_shared.families */
 	bool direct;
 };
 
 const struct gpu_unlock_610_fw_desc *
 gpu_unlock_610_select_firmware(const struct gu_card *recipe);
 
-/* Immutable after preparation, including decoded metadata. Owns gsp and boot. */
+/* Immutable after preparation, including decoded metadata. Owns gsp, boot
+ * and the family Booter. */
 struct gpu_unlock_610_firmware {
-	const struct firmware *gsp, *boot;
+	const struct firmware *gsp, *boot, *booter;
 	struct gpu_unlock_span image_span, sig_span;
 	struct gpu_unlock_boot_desc boot_desc;
 	struct gpu_unlock_radix_plan radix;
+	struct gpu_unlock_booter_hdr booter_hdr;
 	bool prepared;
 	int error;
 };
 
-/* One coordination round. Common images are shared by both firmware families. */
+/* One coordination round. Families are keyed by gu_fw_slot. */
 struct gpu_unlock_610_shared {
-	struct gpu_unlock_610_firmware ga100, ga10x;
-	const struct firmware *booter, *loader;
-	struct gpu_unlock_booter_hdr booter_hdr;
+	struct gpu_unlock_610_firmware families[3];
+	const struct firmware *loader;
 };
 
 /* Serial preparation only; no workers may run until all calls have returned.

@@ -18,8 +18,10 @@ typedef uint64_t u64;
 #include "layout_610.h"
 
 #define GU_BOOTER_IMAGE_SIZE 60160u
+#define GU_BOOTER_IMAGE_SIZE_AD10X 56832u
 #define GU_BOOTER_SIG_TOTAL 384u
 #define GU_PAYLOAD_SIZE 0xf800u
+#define GU_PAYLOAD_SIZE_AD10X 0xfa00u
 #define GU_WPR_META_SIZE 256u
 #define GU_WPR_META_MAGIC 0xdc3aae21371a60b3ull
 #define GU_RADIX_PAGE 4096u
