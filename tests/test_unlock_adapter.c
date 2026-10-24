@@ -463,7 +463,9 @@ int main(int argc, char **argv) {
         int ret=gu_falcon_hs(&io,&eng,&program,&evidence);
         assert(!memcmp(&w,&unchanged,sizeof(w)));
         assert(evidence.reset_asserted && evidence.reset_released);
-        assert(evidence.reloaded==(mode==3) && evidence.started==(mode==3) && evidence.halted==(mode==3));
+        /* Without the pre-start gate, an unreadable CPUCTL only fails at the
+         * final read before START, after the DMA reload. */
+        assert(evidence.reloaded==(mode>=2) && evidence.started==(mode==3) && evidence.halted==(mode==3));
         assert((!ret)==(mode==3));
         assert(fake.starts==(mode==3?1:0));
         if(mode<2)assert(!fake.dma_commands);
@@ -536,9 +538,9 @@ int main(int argc, char **argv) {
             assert(evidence.reset_asserted==(mode!=2) && evidence.reset_released==(mode!=2));
             /* The stale-HALT check reads CPUCTL before the poll, so the
              * poisoned read now fails at launch preparation, before reload. */
-            assert(evidence.reloaded==(variant ? (mode<2 || mode==4) : (mode<2)));
-            assert(evidence.started==(mode<2) && evidence.halted==(mode==0));
-            assert(fake.starts+fake.gsp_starts==(mode<2));
+            assert(evidence.reloaded==(mode<2 || mode==4));
+            assert(evidence.started==(mode<2 || (mode==4 && !variant)) && evidence.halted==(mode==0));
+            assert(fake.starts+fake.gsp_starts==(mode<2 || (mode==4 && !variant)));
             if(mode==1 || mode==2)assert(ret==-ETIMEDOUT);
             assert(!fake.allocs && !fake.live && !fake.regions && !fake.flrs && !fake.pins);
         }
