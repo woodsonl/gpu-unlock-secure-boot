@@ -46,11 +46,12 @@ class PackageTests(unittest.TestCase):
                 with self.subTest(mode=mode):
                     output = root / mode
                     header = root / "payload_words.h"
+                    ad10x_header = root / "payload_words_ad10x.h"
                     argv = ["generate_v67.py", str(package), str(output)]
                     if mode == "payload":
                         argv += ["--payload"]
                     if mode == "header":
-                        argv += ["--header", str(header)]
+                        argv += ["--header", str(header), "--ad10x-header", str(ad10x_header)]
                     with mock.patch.object(generate_v67, "MANIFEST", manifest_path), \
                          mock.patch.object(generate_v67, "PACKAGE_SHA256", hashlib.sha256(package.read_bytes()).hexdigest()), \
                          mock.patch.object(generate_v67, "extract_member", side_effect=lambda _, name: members[name]), \
@@ -62,6 +63,7 @@ class PackageTests(unittest.TestCase):
                         self.assertEqual(payload.read_bytes(), generate_v67.build_payload())
                     if mode == "header":
                         self.assertEqual(header.read_text(), generate_v67.payload_header())
+                        self.assertEqual(ad10x_header.read_text(), generate_v67.ad10x_payload_header())
 
     def test_firmware_install_inventory(self):
         assets = Path(os.environ.get("GPU_UNLOCK_ASSETS", ""))
