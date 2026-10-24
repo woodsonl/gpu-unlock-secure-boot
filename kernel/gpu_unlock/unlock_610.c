@@ -1087,14 +1087,6 @@ static int run_baked_writes(struct unlock_transaction_work *work,
 		if (!i)
 			work->target_before = before;
 	}
-	{
-		u32 ctl = 0, engine = 0;
-
-		if (read_bar(work, GU_SEC2_BASE + GU_FALCON_CPUCTL_OFFSET, &ctl) || inaccessible(ctl) ||
-		    read_bar(work, GU_SEC2_BASE + GU_FALCON_ENGINE_OFFSET, &engine) || inaccessible(engine))
-			return table_failure(work, "prelaunch", &table->entries[0], -ENODEV);
-		dev_dbg(&work->pdev->dev, "baked prelaunch: cpuctl=%#x engine=%#x\n", ctl, engine);
-	}
 	work->state = GU_ACTIVE;
 	for (work->attempt = 1; work->attempt <= 2; work->attempt++) {
 		u32 lo = 0, hi = 0;
