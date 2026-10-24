@@ -24,6 +24,9 @@
 #include "payload_610.h"
 #include "unlock_610.h"
 #include "vbios_610.h"
+/* DIAGNOSTIC BUILD: promote dev_dbg to dev_info (local only) */
+#undef dev_dbg
+#define dev_dbg dev_info
 
 /* Explicit success marker the AD10x payload chain leaves in SEC2 mailbox0. */
 #define GU_AD10X_MARKER 0x67b00001u
