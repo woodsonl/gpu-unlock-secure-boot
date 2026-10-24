@@ -236,6 +236,17 @@ int gu_falcon_hs(const struct gu_falcon_io *io, const struct gu_falcon_engine *e
 	ret = gu_falcon_reset(io, eng, evidence);
 	if (ret)
 		return ret;
+	if (falcon_read(io, eng->base + GU_FALCON_CPUCTL_OFFSET, &cpuctl) || inaccessible(cpuctl))
+		return -EIO;
+	if (cpuctl & 16) {
+		/* A cold AD10x part hands the GSP over with GFW halted after its
+		 * ROM boot; GA parts arrive with HALT already down. Clear the
+		 * halt so the launch's START takes effect; the launch overwrites
+		 * IMEM/DMEM either way. */
+		dev_dbg(io->dev, "Falcon launch: base=%#x clearing stale HALT cpuctl=%#x\n",
+			 eng->base, cpuctl);
+		falcon_write(io, eng->base + GU_FALCON_CPUCTL_OFFSET, cpuctl & ~16u);
+	}
 	ret = gu_falcon_poll(io, eng->base + GU_FALCON_CPUCTL_OFFSET, 16, 0, 1000, true, NULL);
 	if (ret)
 		return ret;

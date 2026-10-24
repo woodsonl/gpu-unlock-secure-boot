@@ -141,7 +141,7 @@ void writel(u32 v,void *p) {
         if(fake.fwsec_wpr){regs[0x1fa824/4]=fake.fwsec_wpr_lo;regs[0x1fa828/4]=fake.fwsec_wpr_hi;}
         regs[0x110100/4]=fake.fwsec_mode==1?2:0x10;
     }
-    if(off==GU_SEC2_BASE+0x100 || off==GU_SEC2_BASE+0x130) {
+    if((off==GU_SEC2_BASE+0x100 || off==GU_SEC2_BASE+0x130) && (v&2)) { /* only a START write launches */
         if(full_active)check_published_image();
         fake.starts++;
         struct unlock_transaction_work *w=last_work;
@@ -534,7 +534,9 @@ int main(int argc, char **argv) {
                 gu_falcon_loader(&io,&eng,&loader,&evidence);
             assert((!ret)==(mode==0) && !memcmp(&w,&unchanged,sizeof(w)));
             assert(evidence.reset_asserted==(mode!=2) && evidence.reset_released==(mode!=2));
-            assert(evidence.reloaded==(mode<2 || mode==4));
+            /* The stale-HALT check reads CPUCTL before the poll, so the
+             * poisoned read now fails at launch preparation, before reload. */
+            assert(evidence.reloaded==(variant ? (mode<2 || mode==4) : (mode<2)));
             assert(evidence.started==(mode<2) && evidence.halted==(mode==0));
             assert(fake.starts+fake.gsp_starts==(mode<2));
             if(mode==1 || mode==2)assert(ret==-ETIMEDOUT);
@@ -722,8 +724,9 @@ int main(int argc, char **argv) {
         if(mode==15)w.load=gpu_unlock_610_select_firmware(gu_card_find(0x20c2));
         u8 image[1024]={0};w.booter_cpu=image;
         int ret=run_privileged_writes(&w,&table);
-        bool success=mode==0 || mode==5 || mode==10 || mode==11 || mode==13 || mode==14 || mode==15;
-        if((!ret)!=success)fprintf(stderr,"runner mode %d: %s",mode,fake.log);
+        /* A stale HALT is now cleared before the launch, so mode 9 succeeds. */
+        bool success=mode==0 || mode==5 || mode==9 || mode==10 || mode==11 || mode==13 || mode==14 || mode==15;
+        if((!ret)!=success)fprintf(stderr,"runner mode %d ret=%d: %s",mode,ret,fake.log);
         assert((!ret)==success);
         assert(!fake.flrs && !fake.gsp_starts && !fake.allocs);
         if(mode==1) {
@@ -747,7 +750,7 @@ int main(int argc, char **argv) {
         } else {
             assert(fake.starts<(mode==12?4:2) && w.state==GU_ACTIVE);
             if(mode==12)assert(fake.starts==3 && !regs[0x9a0148/4]);
-            if(mode==1 || mode==2 || mode==9)assert(!fake.starts);
+            if(mode==1 || mode==2)assert(!fake.starts);
             if(mode==3)assert(w.target_after==0xfffff0ff && !w.invocation_halted);
             if(mode==4 || mode==8)assert(w.invocation_halted && !w.cleanup_complete);
         }
@@ -1103,7 +1106,7 @@ int main(int argc, char **argv) {
     }
     /* Full AD10x (RTX 4080 SUPER) transactions: the baked chain applies its
      * whole write set in a single Booter launch. */
-    for(int mode=0;mode<3;mode++) {
+    for(int mode=0;mode<4;mode++) {
         setup(&w);
         load_rom(argv[1]);
         dev.device=0x2702;regs[0]=0x193000a1;
@@ -1121,6 +1124,7 @@ int main(int argc, char **argv) {
         fake.boot_mode=5;
         if(mode==1)fake.ad_marker_bad=1;
         if(mode==2)fake.ad_drop_wpr=1;
+        if(mode==3)regs[0x110100/4]=0x10; /* cold Ada hands GFW over halted */
         struct gpu_unlock_610_shared shared={0};last_work=NULL;
         struct gu_device device=resolve_device(&dev);
         full_active=true;
@@ -1129,7 +1133,10 @@ int main(int argc, char **argv) {
         if(!ret)ret=gpu_unlock_610_unlock(&device,&shared,false);
         gpu_unlock_610_release_shared(&shared);
         full_active=false;
-        if(!mode) {
+        if(mode==3) {
+            /* The stale HALT is cleared before the FWSEC launch. */
+            assert(!ret && fake.gsp_starts==1 && fake.starts==1 && fake.flrs==1);
+        } else if(!mode) {
             assert(!ret && fake.gsp_starts==1 && fake.starts==1 && fake.flrs==1 && !fake.pins);
             assert(fake.selector_writes==1 && fake.ss1_writes==1 && fake.apertures==1);
             assert(regs[GU_FEAT_SS0_OFFSET/4]==0x88888888 && regs[GU_FEAT_SS1_OFFSET/4]==0x8);
