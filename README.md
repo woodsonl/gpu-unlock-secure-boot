@@ -1,12 +1,12 @@
 # GPU unlock 1.1.0
 
-Unlock FP/BF16 instruction issue rate on consumer Nvidia 30 and 40 series cards to their professional equivalents
+Restore the tensor-core issue rates consumer Nvidia 30 and 40 series cards ship capped: FP16/BF16/TF32, and FP8 on the 40 series, with FP32 accumulate
 
 This Linux kernel module combines the cmpunlocker's V67/PLM technique with the pre-driver timing of the UEFI approach. It runs the unlock, writes the speed selectors (SS0 `0x88888888`, which selects the full BF16 rate, and the 4-bit SS1 `0x8` IMLA4) and performs FLR before the unmodified NVIDIA driver binds the card. It is neither a UEFI application nor a patched NVIDIA driver. 
 
 The benefit of this early kmod driver is that it does not require manual patching each time nvidia releases a new driver version.
 
-The effect of this unlock is that it doubles the instruction issuing speed of FP/BF16 FMA into FP32 operations on GA102, GA103, GA104, GA106 and AD10x (RTX 40 series) cards.
+The unlock lifts the capped tensor paths to full rate, up to double the raw issue rate; sustained gains are lower under the power cap. Modes already at full rate (FP16 with FP16 accumulate, INT8, CUDA-core FP32) do not move.
 
 [3090 Ti dense 8192³ GEMM at 450 W, five-sample medians with FP32 accumulation](https://github.com/Zagitta/gpu-unlock/issues/1#issue-5905622687):
 

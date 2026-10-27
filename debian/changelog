@@ -1,3 +1,15 @@
+gpu-unlock (1.2.0) UNRELEASED; urgency=medium
+
+  * Reframe the unlock as the tensor-rate restore it is: FP16/BF16/TF32
+    everywhere, FP8 on the 40 series, all with FP32 accumulate; modes
+    already at full rate do not move. Evidence: TF32 in the original
+    3090 Ti table, FP8 on mrkiltor's 4060 and the gpu-unlock-ada
+    matched pairs.
+  * 4060 Ti 16GB row gains its matched stock baseline (+78% BF16,
+    efisuby, ada#98).
+
+ -- woodsonl <65194841+woodsonl@users.noreply.github.com>  Tue, 27 Oct 2026 21:00:00 +0000
+
 gpu-unlock (1.1.0) UNRELEASED; urgency=medium
 
   * Initial release.
