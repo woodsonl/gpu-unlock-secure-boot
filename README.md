@@ -1,12 +1,12 @@
 # GPU unlock 1.1.0
 
-Unlock FP/BF16 instruction issue rate on consumer Nvidia 30 series cards to their professional equivalents
+Unlock FP/BF16 instruction issue rate on consumer Nvidia 30 and 40 series cards to their professional equivalents
 
 This Linux kernel module combines the cmpunlocker's V67/PLM technique with the pre-driver timing of the UEFI approach. It runs the unlock, writes the speed selectors (SS0 `0x88888888`, which selects the full BF16 rate, and the 4-bit SS1 `0x8` IMLA4) and performs FLR before the unmodified NVIDIA driver binds the card. It is neither a UEFI application nor a patched NVIDIA driver. 
 
 The benefit of this early kmod driver is that it does not require manual patching each time nvidia releases a new driver version.
 
-The effect of this unlock is that it doubles the instruction issuing speed of FP/BF16 FMA into FP32 operations on GA102, GA103, GA104 and GA106 cards.
+The effect of this unlock is that it doubles the instruction issuing speed of FP/BF16 FMA into FP32 operations on GA102, GA103, GA104, GA106 and AD10x (RTX 40 series) cards.
 
 [3090 Ti dense 8192³ GEMM at 450 W, five-sample medians with FP32 accumulation](https://github.com/Zagitta/gpu-unlock/issues/1#issue-5905622687):
 
@@ -15,6 +15,67 @@ The effect of this unlock is that it doubles the instruction issuing speed of FP
 | FP16  | 87.46 TFLOPS | 118.39 TFLOPS |
 | BF16  | 87.50 TFLOPS | 157.41 TFLOPS |
 | TF32  | 42.58 TFLOPS | 82.61 TFLOPS  |
+
+
+AD10x (RTX 40 series) uses the payload chain published by
+[TOTORONG/AD103_win_unlocker](https://huggingface.co/TOTORONG/AD103_win_unlocker):
+one Booter launch applies the four PLM writes with every write baked into the
+payload, and the exit leaves a fixed marker in SEC2 mailbox0. The GA102
+Booter the GA10x path uses halts on Ada without opening FEAT permissions.
+Boot logs and before/after benchmarks: `docs/evidence/`.
+
+## Tested cards
+
+Results reported by users. The module accepts every GeForce ID listed in
+`kernel/gpu_unlock/main.c`, but the cards below are the ones someone has
+reported on. Please add yours with a
+[compatibility report](https://github.com/Zagitta/gpu-unlock/issues/new?template=compatibility-report.yml),
+whether it worked or not.
+
+| Chip  | Card                              | PCI ID      | Result                              | BF16 GEMM gain | Reports |
+| ----- | --------------------------------- | ----------- | ----------------------------------- | -------------- | ------- |
+| GA102 | RTX 3090 Ti                       | `10de:2203` | Unlocked                            | +68–80%        | [#1](https://github.com/Zagitta/gpu-unlock/issues/1) |
+| GA102 | RTX 3090                          | `10de:2204` | Unlocked                            | +25–67%        | [#5](https://github.com/Zagitta/gpu-unlock/issues/5), [#9](https://github.com/Zagitta/gpu-unlock/issues/9), [#10](https://github.com/Zagitta/gpu-unlock/issues/10), [#17](https://github.com/Zagitta/gpu-unlock/issues/17), [#25](https://github.com/Zagitta/gpu-unlock/issues/25), [#27](https://github.com/Zagitta/gpu-unlock/issues/27), [#33](https://github.com/Zagitta/gpu-unlock/issues/33), [#148](https://github.com/Zagitta/gpu-unlock/issues/148), [#152](https://github.com/Zagitta/gpu-unlock/issues/152), [#155](https://github.com/Zagitta/gpu-unlock/issues/155), [#158](https://github.com/Zagitta/gpu-unlock/issues/158) |
+| GA102 | RTX 3080 Ti 20 GB (OEM, GA102-250) | `10de:2205` | Unlock completes, BF16 stays at half rate | —        | [#28](https://github.com/Zagitta/gpu-unlock/issues/28) |
+| GA102 | RTX 3080 10 GB                    | `10de:2206` | Unlocked                            | +70–73%        | [#14](https://github.com/Zagitta/gpu-unlock/issues/14) |
+| GA102 | RTX 3080 20 GB (memory upgrade)   | `10de:2206` | Unlocked                            | +56–59%        | [#10](https://github.com/Zagitta/gpu-unlock/issues/10), [#15](https://github.com/Zagitta/gpu-unlock/issues/15) |
+| GA104 | RTX 3070                          | `10de:2484` | Unlocked                            | +73–81%        | [#10](https://github.com/Zagitta/gpu-unlock/issues/10), [#12](https://github.com/Zagitta/gpu-unlock/issues/12) |
+| GA104 | RTX 3070 LHR                      | `10de:2488` | Unlocked                            | +77–84%        | [#74](https://github.com/Zagitta/gpu-unlock/issues/74), [#137](https://github.com/Zagitta/gpu-unlock/issues/137) |
+| GA104 | RTX 3070 Ti                       | `10de:2482` | Not tested with this module (the same unlock worked from a UEFI port on Windows) | — | [#32](https://github.com/Zagitta/gpu-unlock/issues/32) |
+| GA106 | RTX 3060 12 GB                    | `10de:2504` | Unlocked                            | about +80%     | [#13](https://github.com/Zagitta/gpu-unlock/pull/13), [#31](https://github.com/Zagitta/gpu-unlock/issues/31) |
+| GA106M | RTX 3060 Laptop 6 GB              | `10de:2560` | Unlocked                            | +56–60%        | [#86](https://github.com/Zagitta/gpu-unlock/issues/86) |
+| GA103 | any                               | `10de:2414` | No reports yet                      | —              | — |
+| AD102 | RTX 4090                          | `10de:2684` | Unlocked                            | +17% cuBLAS, +100% raw mma | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD103 | RTX 4080 SUPER                    | `10de:2702` | Unlocked                            | +69%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD103 | RTX 4080                          | `10de:2704` | Unlocked                            | +53%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD104 | RTX 4070 Ti                       | `10de:2782` | Unlocked                            | +84%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD106 | RTX 4060 Ti 8 GB                  | `10de:2803` | Unlocked                            | +54%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD106 | RTX 4060 Ti 16 GB                 | `10de:2805` | Unlocked                            | full rate on all fields | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD103 | RTX 4070                          | `10de:2709` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD103 | RTX 4090 Laptop                   | `10de:2757` | Unlock runs, throughput unchanged   | —              | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD104 | RTX 4070 Ti SUPER                 | `10de:2705` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD104 | RTX 4070 SUPER                    | `10de:2783` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD104 | RTX 4070                          | `10de:2786` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD107M | RTX 4060 Laptop                  | `10de:28a0` | Unlocked                            | power-capped 35/80 W | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD107 | RTX 4060                         | `10de:2882` | Unlocked                            | +45%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) (two boards, one Secure Boot enforced) |
+| AD107M | RTX 4050 Mobile                  | `10de:28e1` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+
+The gains are dense GEMM throughput from each report's own benchmark, so
+they are not directly comparable. The power limit matters a lot: the lowest
+figure (+25%) is from cards capped at 225 W.
+
+Matrix-heavy work speeds up: LLM prefill (+14–36% in
+[#9](https://github.com/Zagitta/gpu-unlock/issues/9),
+[#15](https://github.com/Zagitta/gpu-unlock/issues/15),
+[#25](https://github.com/Zagitta/gpu-unlock/issues/25) and
+[#33](https://github.com/Zagitta/gpu-unlock/issues/33)), diffusion and
+FlashAttention. LLM decode, which is limited by memory bandwidth, and INT8
+work stay about the same. The reports that compared outputs found them
+bit-identical before and after.
+
+Reports also cover up to four cards in one machine, the card driving the
+display, and cards passed through to a VM with vfio-pci
+([#17](https://github.com/Zagitta/gpu-unlock/issues/17)).
 
 ## How to install
 

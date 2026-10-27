@@ -36,3 +36,13 @@ The Linux loading geometry, register sequence and success gates are ported from
 That report records one successful RTX 4090 production-booter transaction.
 A hardware repeat of the refactored path is still needed. AD102 uses the same per-entry signature image as GA10x. Its
 privileged stores are WPR_CFG, WPR and FEAT.
+
+The AD10x payload (four PLM writes plus the SEC2 mailbox marker in one
+launch) is derived from TOTORONG/AD103_win_unlocker
+(https://huggingface.co/TOTORONG/AD103_win_unlocker), file
+`source/firmware-tools/ad102_payload.py` at revision
+`51df9c17ec89eb8486df52cc9079dde4bd1f9974`, license GPL-2.0-only. The
+words in kernel/gpu_unlock/recipes.c reproduce that image exactly. The
+AD102 Booter and GSP boot assets are decoded unchanged from the pinned
+610.43.03 source archive; per that source, AD102/AD103/AD104/AD106/AD107
+all boot the AD102 Booter archive.
