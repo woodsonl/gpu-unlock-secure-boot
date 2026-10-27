@@ -1164,8 +1164,6 @@ static int run_baked_writes(struct unlock_transaction_work *work,
 	int ret;
 	u32 lo = 0, hi = 0;
 
-	if (work->state != GU_PUBLISHED)
-		return GU_RESULT(-EPROTO);
 	for (i = 0; i < table->count; i++) {
 		u32 before = 0;
 
