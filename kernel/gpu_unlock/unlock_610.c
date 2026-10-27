@@ -1039,6 +1039,9 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
 	    work->payload->completion == GU_PAYLOAD_HALT_RESET_PLM_ECHO)
 		cleanup_complete = mailbox0 == lower_32_bits(work->meta.dma) &&
 			mailbox1 == upper_32_bits(work->meta.dma);
+	if (cleanup_complete &&
+	    work->payload->completion == GU_PAYLOAD_HALT_RESET_PLM_MARKER)
+		cleanup_complete = mailbox0 == work->payload->marker;
 	dev_dbg(&work->pdev->dev,
 		 "invocation: index=%zu attempt=%u reset=%u/%u reload=%u start=%u cpuctl=%#x engine=%#x reset_plm@%#x=%#x mailbox=%#x:%#x acr=%#x csberr=%#x fhstate=%#x wpr2=%#x:%#x plm_feat=%#x plm_wpr_cfg=%#x fresh=%u cleanup_observed=%u result=%d\n",
 		 work->write_index, work->attempt, launch.reset_asserted,
@@ -1149,7 +1152,77 @@ static int table_failure(struct unlock_transaction_work *work, const char *phase
 		work->attempt, entry->addr, entry->value, observed, ret);
 	return GU_RESULT(ret);
 }
-static int run_privileged_writes(struct unlock_transaction_work *work,
+/* A baked payload performs every privileged write in one launch with the
+ * write set fixed in its words; the table is only the readback contract.
+ * Verify the whole table after the single launch instead of relaunching
+ * per entry. */
+static int run_baked_writes(struct unlock_transaction_work *work,
+			     const struct gu_write_table *table)
+{
+	size_t i;
+	bool verified = false;
+	int ret;
+	u32 lo = 0, hi = 0;
+
+	if (work->state != GU_PUBLISHED)
+		return GU_RESULT(-EPROTO);
+	for (i = 0; i < table->count; i++) {
+		u32 before = 0;
+
+		if (read_bar(work, table->entries[i].addr, &before) ||
+		    (before & 0xffff0000u) == 0xbadf0000u)
+			return table_failure(work, "prelaunch", &table->entries[i], before, -ENODEV);
+	}
+	work->state = GU_ACTIVE;
+	for (work->attempt = 1; work->attempt <= 2; work->attempt++) {
+		bool ok = true;
+
+		work->error_reported = false;
+		work->invocation_halted = false;
+		work->write_index = 0;
+		ret = restore_frts(work);
+		if (ret)
+			return table_failure(work, "restore", &table->entries[0], 0, ret);
+		gu_payload_build(work->payload, work->buffer.cpu, 0, 0);
+		put_le64((u8 *)work->meta.cpu + 72, work->buffer.dma);
+		put_le64((u8 *)work->meta.cpu + 80, work->payload->size);
+		dma_wmb();
+		ret = unlock_transaction_boot(work);
+		if (read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &lo) ||
+		    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &hi))
+			return table_failure(work, "result-inaccessible", &table->entries[0], 0, -ENODEV);
+		if (ret)
+			return table_failure(work, "completion", &table->entries[0], 0, ret);
+		for (i = 0; i < table->count; i++) {
+			const struct gu_reg_write *entry = &table->entries[i];
+			u32 after = 0;
+
+			work->write_index = i;
+			if (read_bar(work, entry->addr, &after) ||
+			    (after & 0xffff0000u) == 0xbadf0000u)
+				return table_failure(work, "readback", entry, after, -ENODEV);
+			dev_dbg(&work->pdev->dev,
+				 "baked write result: index=%zu/%zu attempt=%u address=%#x expected=%#x observed=%#x required=%u\n",
+				 i, table->count, work->attempt, entry->addr,
+				 entry->value, after, !entry->optional);
+			if (!entry->optional && after != entry->value)
+				ok = false;
+		}
+		if (ok) {
+			verified = true;
+			break;
+		}
+		table_failure(work, "readback", &table->entries[0], 0, -EIO);
+	}
+	if (!verified)
+		return table_failure(work, "readback-exhausted",
+				     &table->entries[table->count - 1], 0, -EIO);
+	ret = restore_frts(work);
+	return ret && table->count ?
+		table_failure(work, "final-FRTS", &table->entries[table->count - 1], 0, ret) : ret;
+}
+
+static int run_privileged_writes(struct unlock_transaction_work * work,
 				 const struct gu_write_table *table)
 {
 	size_t i;
@@ -1158,6 +1231,8 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 	if (work->state != GU_PUBLISHED && work->state != GU_ACTIVE)
 		return GU_RESULT(-EPROTO);
 	work->state = GU_ACTIVE;
+	if (work->payload->baked)
+		return run_baked_writes(work, table);
 	for (i = 0; i < table->count; i++) {
 		const struct gu_reg_write *entry = &table->entries[i];
 		work->write_index = i;
@@ -1288,6 +1363,20 @@ static int run_host_writes(struct unlock_transaction_work *work,
 		dev_info(&work->pdev->dev,
 			 "gpu_unlock: stage=host ss0=%#x ss1=%#x plm_feat=%#x plm_wpr_cfg=%#x\n",
 			 ss0, ss1, feat, wpr_cfg);
+	}
+	/* FEATURE_READOUT_1 carries nine 3-bit effective-speed fields; zero
+	 * once every override is in effect. Required on the baked AD10x
+	 * chain, where it is the hardware's own view of the selectors. */
+	if (work->payload->baked) {
+		u32 readout = 0;
+
+		if (read_bar(work, GU_FEAT_READOUT_1_OFFSET, &readout) ||
+		    inaccessible(readout))
+			return GU_RESULT(-ENODEV);
+		dev_info(&work->pdev->dev, "AD10x selectors-applied: readout1=%#x full=%u\n",
+			 readout, !(readout & GU_SPEED_READOUT_MASK));
+		if (readout & GU_SPEED_READOUT_MASK)
+			return GU_RESULT(-EIO);
 	}
 	return 0;
 }
@@ -1466,6 +1555,18 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 	work->state = GU_QUIESCED;
 	if (ss0 != GU_SS0_UNLOCK || ss1 != GU_SS1_UNLOCK)
 		return GU_RESULT(-EIO);
+	if (work->payload->baked) {
+		/* The FEAT PLM override must survive the FLR: the selectors it
+		 * unlocked stay effective for the stock driver, and readout1
+		 * must still report every field at full rate. */
+		u32 readout = 0;
+
+		if (plm != ~0u)
+			return GU_RESULT(-EIO);
+		if (read_bar(work, GU_FEAT_READOUT_1_OFFSET, &readout) ||
+		    inaccessible(readout) || (readout & GU_SPEED_READOUT_MASK))
+			return GU_RESULT(-EIO);
+	}
 	dev_info(&work->pdev->dev,
 		 "gpu_unlock: stage=flr post_wpr2=%#x:%#x ss0=%#x ss1=%#x plm=%#x cmd=%#x devsta=%#x chip=%#x\n",
 		 lo, hi, ss0, ss1, plm, command, pending, chip);

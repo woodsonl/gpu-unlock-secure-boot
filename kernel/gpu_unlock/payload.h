@@ -17,6 +17,10 @@ struct gu_payload_word {
 enum gu_payload_completion {
 	GU_PAYLOAD_HALT_RESET_PLM,
 	GU_PAYLOAD_HALT_RESET_PLM_ECHO,
+	/* HALT and RESET_PLM as above, plus a fixed marker value the payload
+	 * leaves in MAILBOX0: independent evidence an all-ones PLM is the
+	 * payload's doing and not a wired-open register. */
+	GU_PAYLOAD_HALT_RESET_PLM_MARKER,
 };
 
 /* One signed SEC2 Booter's DMEM program. Selected by the Booter, never by the
@@ -30,6 +34,8 @@ struct gu_payload {
 	u32 value_off, address_off;
 	const struct gu_payload_word *words;
 	size_t word_count;
+	bool baked;		/* words carry every write; launch once */
+	u32 marker;		/* MAILBOX0 value for the MARKER completion */
 	enum gu_payload_completion completion;
 };
 

@@ -49,7 +49,9 @@ int gu_payload_build(const struct gu_payload *payload, u8 *image,
 		put_word(image, offset, payload->fill);
 	for (i = 0; i < payload->word_count; i++)
 		put_word(image, payload->words[i].offset, payload->words[i].value);
-	put_word(image, payload->value_off, value);
-	put_word(image, payload->address_off, address);
+	if (!payload->baked) {
+		put_word(image, payload->value_off, value);
+		put_word(image, payload->address_off, address);
+	}
 	return 0;
 }

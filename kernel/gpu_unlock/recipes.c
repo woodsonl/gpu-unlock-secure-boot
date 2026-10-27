@@ -37,16 +37,46 @@ static const struct gu_payload_word ga102_v67_words[] = {
 }
 
 static const struct gu_payload ga102_v67 = GU_PAYLOAD_V67("ga102-v67");
-/* No payload has been derived for the GA100 or AD102 signed Booter yet; both
- * reuse the GA102 V67 body until one is. Replace the descriptor when it lands. */
+/* No payload has been derived for the GA100 signed Booter yet; it reuses the
+ * GA102 V67 body until one is. Replace the descriptor when it lands. */
 static const struct gu_payload ga100_v67 = GU_PAYLOAD_V67("ga100-v67");
-static const struct gu_payload ad102_v67 = GU_PAYLOAD_V67("ad102-v67");
 
-/* Same per-entry image as GA10x. These are the stores, in order. */
-static const struct gu_reg_write ad102_plm[] = {
-	{ GU_WPR_CFG_PLM_OFFSET,	0xfffff0ff },
-	{ GU_WPR_PLM_OFFSET, 		0xffffffff },
-	{ GU_FEAT_PLM_OFFSET, 		0xffffffff },
+/* AD10x four-PLM V67 chain, from TOTORONG/AD103_win_unlocker
+ * (GPL-2.0-only), source/firmware-tools/ad102_payload.py, revision
+ * 51df9c17ec89eb8486df52cc9079dde4bd1f9974. Every write is baked into
+ * the words, one launch performs all four, and the exit leaves a fixed
+ * marker in MAILBOX0. Verified on AD102/103/104/106/107 hardware in
+ * PR #24 and the gpu-unlock-ada canary reports. */
+static const struct gu_payload_word ad10x_v67_words[] = {
+	{ 0x1100, 0x00000007 },
+	{ 0xf948, 0xfffff0ff }, { 0xf950, 0x000021b2 }, { 0xf960, 0x001fa7cc },
+	{ 0xf968, 0x000033fc }, { 0xf974, 0xffffffff }, { 0xf97c, 0x0000256f },
+	{ 0xf980, 0x00007a02 }, { 0xf984, 0x009a0148 }, { 0xf98c, 0x000033fc },
+	{ 0xf998, 0xffffffff }, { 0xf9a0, 0x0000256f }, { 0xf9a4, 0x00007a02 },
+	{ 0xf9a8, 0x001fa7c4 }, { 0xf9b0, 0x000033fc }, { 0xf9bc, 0xffffffff },
+	{ 0xf9c4, 0x0000256f }, { 0xf9c8, 0x00007a02 }, { 0xf9cc, 0x00823804 },
+	{ 0xf9d4, 0x000033fc }, { 0xf9e0, 0x67b00001 }, { 0xf9e8, 0x0000256f },
+	{ 0xf9ec, 0x00007a02 }, { 0xf9f8, 0x000031b5 }, { 0xf9fc, 0x0000771e },
+};
+static const struct gu_payload ad10x_v67 = {
+	.name = "ad10x-v67",
+	.size = 0xfa00,
+	.fill = 0x0000019c,
+	.value_off = 0xf9e0, .address_off = 0xf9e0, /* unused when baked */
+	.words = ad10x_v67_words,
+	.word_count = sizeof(ad10x_v67_words) / sizeof(ad10x_v67_words[0]),
+	.baked = true,
+	.marker = 0x67b00001,
+	.completion = GU_PAYLOAD_HALT_RESET_PLM_MARKER,
+};
+
+/* The readback contract for the baked AD10x chain. FBPA does not take
+ * the write on any observed Ada part, so it is written but not required. */
+static const struct gu_reg_write ad10x_plm[] = {
+	{ GU_WPR_CFG_PLM_OFFSET,	0xfffff0ff, false },
+	{ GU_FBPA_PLM_OFFSET,		0xffffffff, true },
+	{ GU_WPR_PLM_OFFSET, 		0xffffffff, false },
+	{ GU_FEAT_PLM_OFFSET, 		0xffffffff, false },
 };
 
 /* Only the masks needed by the GA10x compute recipe. */
@@ -112,7 +142,7 @@ static const struct gu_booter sec2_ga102 = {
 static const struct gu_booter sec2_ad102 = {
 	.file = GU_FW_BOOTER_AD102,
 	.launch = GU_SEC2_HS,
-	.payload = &ad102_v67,
+	.payload = &ad10x_v67,
 	.expect = {
 		.image_size = 0xde00,
 		.num_sigs = 2,
@@ -166,7 +196,7 @@ static const struct gu_family ga10x = {
 };
 static const struct gu_family ad102 = {
 	.name = "AD102",
-	.privileged = GU_WRITE_TABLE(ad102_plm),
+	.privileged = GU_WRITE_TABLE(ad10x_plm),
 	.host = GU_WRITE_TABLE(selectors),
 	.fw = &ad102_fw,
 	.booter = &sec2_ad102,
@@ -175,6 +205,10 @@ static const struct gu_family ad102 = {
 };
 
 #define AD102(id) { id, 0x192, &ad102 }
+#define AD103(id) { id, 0x193, &ad102 }
+#define AD104(id) { id, 0x194, &ad102 }
+#define AD106(id) { id, 0x196, &ad102 }
+#define AD107(id) { id, 0x197, &ad102 }
 
 #define GA100(id) { id, 0x170, &ga100 }
 #define GA102(id) { id, 0x172, &ga10x }
@@ -201,6 +235,20 @@ static const struct gu_card cards[] = {
 	GA106(0x2501), GA106(0x2503), GA106(0x2504), GA106(0x2505),
 	GA106(0x2507), GA106(0x2508), GA106(0x2509), GA106(0x252f),
 	GA106(0x2544),
+	/* AD102 (validated on RTX 4090) */
+	AD102(0x2684),
+	/* AD103: 4080 SUPER and 4060 Ti 8GB tested by PR #24; the rest
+	 * community-reported with boot logs and benchmarks (PR #24) or
+	 * canary reports at JustAResearcher/gpu-unlock-ada (docs/ada-*.md) */
+	AD103(0x2702), AD103(0x2704), AD103(0x2705), AD103(0x2709),
+	AD103(0x2757),
+	/* AD104 */
+	AD104(0x2782), AD104(0x2783), AD104(0x2786),
+	/* AD106 */
+	AD106(0x2803), AD106(0x2805),
+	/* AD107: 0x2882 verified on two boards, one with Secure Boot
+	 * enforced (PR #24); 0x2757 above unlocks with no throughput change */
+	AD107(0x2882), AD107(0x28a0), AD107(0x28e1),
 };
 
 const struct gu_card *gu_card_find(u16 device)

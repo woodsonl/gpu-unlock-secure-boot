@@ -16,7 +16,9 @@
 #define GU_FW_BOOT_AD102   "gpu-unlock/610.43.03/gsp_boot_ad102.bin"
 #define GU_FW_DESC_AD102   "gpu-unlock/610.43.03/gsp_boot_desc_ad102.bin"
 
-struct gu_reg_write { u32 addr, value; };
+/* optional: the payload writes it, but the readback may legitimately not
+ * change (FBPA PLM on Ada); required entries must read back the value. */
+struct gu_reg_write { u32 addr, value; bool optional; };
 struct gu_write_table { const struct gu_reg_write *entries; size_t count; };
 
 /* Header fields that differ between signed Booter images. The common checks
