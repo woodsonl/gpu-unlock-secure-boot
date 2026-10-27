@@ -50,7 +50,7 @@ whether it worked or not.
 | AD103 | RTX 4080                          | `10de:2704` | Unlocked                            | +53%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
 | AD104 | RTX 4070 Ti                       | `10de:2782` | Unlocked                            | +84%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
 | AD106 | RTX 4060 Ti 8 GB                  | `10de:2803` | Unlocked                            | +54%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
-| AD106 | RTX 4060 Ti 16 GB                 | `10de:2805` | Unlocked                            | full rate on all fields | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
+| AD106 | RTX 4060 Ti 16 GB                 | `10de:2805` | Unlocked                            | +78%           | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) ([kevinboss](https://github.com/Zagitta/gpu-unlock/pull/24#issuecomment-6404993003), [ada#98](https://github.com/JustAResearcher/gpu-unlock-ada/issues/98)) |
 | AD103 | RTX 4070                          | `10de:2709` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
 | AD103 | RTX 4090 Laptop                   | `10de:2757` | Unlock runs, throughput unchanged   | —              | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
 | AD104 | RTX 4070 Ti SUPER                 | `10de:2705` | Unlocked                            | canary report | [#24](https://github.com/Zagitta/gpu-unlock/pull/24) |
